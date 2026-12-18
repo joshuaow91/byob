@@ -1,0 +1,5 @@
+interface:
+  display_name: "Run BYOB Prod"
+  short_description: "Start local BYOB servers with the production profile"
+policy:
+  allow_implicit_invocation: false

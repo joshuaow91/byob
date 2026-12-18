@@ -1,5 +1,7 @@
-use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -33,46 +35,23 @@ fn dialog(script: &str, args: &[&str]) -> Result<String> {
     Ok(text)
 }
 
-pub fn folder() -> Result<Option<PathBuf>> {
-    let path = dialog(
-        r#"
-        on run argv
-            try
-                return POSIX path of (choose folder with prompt "Choose the folder that contains your Git repositories")
-            on error number -128
-                return ""
-            end try
-        end run
-    "#,
-        &[],
-    )?;
-    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
-}
-
-pub fn choices(prompt: &str, labels: &[String], multiple: bool) -> Result<Vec<usize>> {
+pub fn choices(prompt: &str, labels: &[String]) -> Result<Vec<usize>> {
     let choices: Vec<String> = labels
         .iter()
         .enumerate()
-        .map(|(i, label)| format!("{}. {label}", i + 1))
+        .map(|(index, label)| format!("{}. {label}", index + 1))
         .collect();
-    let mut args = vec![prompt, if multiple { "yes" } else { "no" }];
+    let mut args = vec![prompt];
     args.extend(choices.iter().map(String::as_str));
     let result = dialog(
         r#"
         on run argv
-            set entries to items 3 thru -1 of argv
-            if (item 2 of argv) is "yes" then
-                set picked to choose from list entries with title "BYOB" with prompt (item 1 of argv) with multiple selections allowed
-            else
-                set picked to choose from list entries with title "BYOB" with prompt (item 1 of argv)
-            end if
+            set entries to items 2 thru -1 of argv
+            set picked to choose from list entries with title "BYOB" with prompt (item 1 of argv)
             if picked is false then return ""
-            set pickedIndexes to {}
             repeat with rowNumber from 1 to (count entries)
-                if picked contains (item rowNumber of entries) then set end of pickedIndexes to rowNumber
+                if picked contains (item rowNumber of entries) then return rowNumber
             end repeat
-            set AppleScript's text item delimiters to ","
-            return pickedIndexes as text
         end run
     "#,
         &args,
@@ -80,46 +59,102 @@ pub fn choices(prompt: &str, labels: &[String], multiple: bool) -> Result<Vec<us
     if result.is_empty() {
         return Ok(Vec::new());
     }
-    result
-        .split(',')
-        .map(|s| {
-            let index = s.parse::<usize>()?;
-            if index == 0 || index > labels.len() {
-                return Err("Picker returned an invalid index".into());
-            }
-            Ok(index - 1)
-        })
-        .collect()
-}
-
-pub fn text(prompt: &str, default: &str) -> Result<Option<String>> {
-    let response = dialog(
-        r#"
-        on run argv
-            try
-                return text returned of (display dialog (item 1 of argv) with title "BYOB" default answer (item 2 of argv))
-            on error number -128
-                return ""
-            end try
-        end run
-    "#,
-        &[prompt, default],
-    )?;
-    Ok((!response.is_empty()).then_some(response))
-}
-
-pub fn message(title: &str, body: &str) -> Result<()> {
-    dialog(r#"
-        on run argv
-            display dialog (item 2 of argv) with title (item 1 of argv) buttons {"OK"} default button "OK"
-        end run
-    "#, &[title, body]).map(|_| ())
-}
-
-pub fn open(args: &[&std::ffi::OsStr]) -> io::Result<()> {
-    if Command::new("/usr/bin/open").args(args).status()?.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other("macOS could not open the selection"))
+    let index = result.parse::<usize>()?;
+    if index == 0 || index > labels.len() {
+        return Err("Picker returned an invalid index".into());
     }
+    Ok(vec![index - 1])
+}
+
+#[derive(Serialize)]
+struct RepoPickerInput<'a> {
+    launcher: PathBuf,
+    root: Option<&'a Path>,
+    app: Option<DesktopApp>,
+    favorites: &'a BTreeSet<PathBuf>,
+    defaults: &'a BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopApp {
+    Claude,
+    Codex,
+}
+
+#[derive(Deserialize)]
+pub struct RepoPickerResult {
+    pub root: Option<PathBuf>,
+    pub app: Option<DesktopApp>,
+    pub project_name: String,
+    pub reuse_worktrees: bool,
+    pub selected: BTreeSet<PathBuf>,
+    pub favorites: BTreeSet<PathBuf>,
+}
+
+pub fn repositories(
+    executable: &Path,
+    root: Option<&Path>,
+    app: Option<DesktopApp>,
+    favorites: &BTreeSet<PathBuf>,
+    defaults: &BTreeSet<PathBuf>,
+) -> Result<RepoPickerResult> {
+    let input = serde_json::to_vec(&RepoPickerInput {
+        launcher: std::env::current_exe()?,
+        root,
+        app,
+        favorites,
+        defaults,
+    })?;
+    let mut child = Command::new(executable)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not launch the BYOB repo picker: {error}. Install it with scripts/install-macos.sh."))?;
+    child
+        .stdin
+        .take()
+        .ok_or("Missing repo picker stdin")?
+        .write_all(&input)?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err("The BYOB repo picker exited early".into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+pub fn open_workspace(app: DesktopApp, workspace: &Path, home: &Path) -> Result<()> {
+    let (cli, action) = match app {
+        DesktopApp::Claude => ("claude", "--desktop"),
+        DesktopApp::Codex => ("codex", "app"),
+    };
+    let local_cli = home.join(".local/bin").join(cli);
+    let executable = if local_cli.is_file() {
+        local_cli.as_path()
+    } else {
+        Path::new(cli)
+    };
+    let mut command = Command::new(executable);
+    command.arg(action).current_dir(workspace);
+    if app == DesktopApp::Codex {
+        command.arg(workspace);
+    }
+    let launch_error = |error: &str| {
+        format!(
+            "Workspace created at {}, but {cli} could not open it: {error}",
+            workspace.display()
+        )
+    };
+    let output = command
+        .output()
+        .map_err(|error| launch_error(&error.to_string()))?;
+    if !output.status.success() {
+        let details = if output.stderr.is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        return Err(launch_error(String::from_utf8_lossy(details).trim()).into());
+    }
+    Ok(())
 }

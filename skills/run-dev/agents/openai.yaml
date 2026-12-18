@@ -1,0 +1,5 @@
+interface:
+  display_name: "Run BYOB Dev"
+  short_description: "Start local BYOB servers with the development profile"
+policy:
+  allow_implicit_invocation: false
